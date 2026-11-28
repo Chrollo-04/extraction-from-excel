@@ -1,0 +1,385 @@
+# Install once:  pip install openpyxl rapidfuzz
+import os
+import re
+import shutil
+import sys
+import threading
+import unicodedata
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from openpyxl import load_workbook
+from openpyxl.styles import PatternFill
+from rapidfuzz import process, fuzz
+
+# ---------------- SETTINGS ----------------
+A_COL = "E"          # file 1: column to search in AND to copy
+B_TIERS_COL = "C"    # file 2: "Tiers" column
+B_TARGET_COL = "D"   # file 2: where the value is pasted
+A_HEADER_ROWS = 0    # file 1: number of header rows
+B_HEADER_ROWS = 1    # file 2: number of header rows
+DEFAULT_THRESHOLD = 80
+# ------------------------------------------
+
+YELLOW = PatternFill("solid", fgColor="FFF2CC")  # similar match -> verify
+RED_FILL = PatternFill("solid", fgColor="F8CBAD")  # no match found
+
+
+# ======================= CORE LOGIC =======================
+def normalize(text):
+    """Lowercase, remove accents, punctuation and extra spaces."""
+    text = str(text or "").strip().lower()
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = re.sub(r"[^a-z0-9 ]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def process_files(file_a, file_b, threshold, progress=None):
+    """Search each Tiers name of file B in column E of file A and paste it."""
+    ws_a = load_workbook(file_a, data_only=True).active
+    lookup = {}
+    for row in range(A_HEADER_ROWS + 1, ws_a.max_row + 1):
+        value = ws_a[f"{A_COL}{row}"].value
+        key = normalize(value)
+        if key and key not in lookup:
+            lookup[key] = value
+    names = list(lookup.keys())
+
+    wb_b = load_workbook(file_b)
+    ws_b = wb_b.active
+    first, last = B_HEADER_ROWS + 1, ws_b.max_row
+    exact = fuzzy = missing = 0
+
+    for row in range(first, last + 1):
+        if progress:
+            progress(row - first + 1, max(last - first + 1, 1))
+        tiers = normalize(ws_b[f"{B_TIERS_COL}{row}"].value)
+        if not tiers:
+            continue
+        target = ws_b[f"{B_TARGET_COL}{row}"]
+
+        if tiers in lookup:
+            target.value = lookup[tiers]
+            exact += 1
+            continue
+
+        best = process.extractOne(tiers, names, scorer=fuzz.token_sort_ratio,
+                                  score_cutoff=threshold)
+        if best:
+            target.value = lookup[best[0]]
+            target.fill = YELLOW
+            fuzzy += 1
+        else:
+            target.fill = RED_FILL
+            missing += 1
+
+    folder, name = os.path.split(file_b)
+    output = os.path.join(folder, os.path.splitext(name)[0] + "_resultat.xlsx")
+    wb_b.save(output)
+    return {"exact": exact, "fuzzy": fuzzy, "missing": missing, "output": output}
+
+
+# ============================ UI ============================
+BG = "#121A24"
+PANEL = "#1B2530"
+PANEL_HI = "#26323F"
+LINE = "#2C3A48"
+TEXT = "#E7ECF1"
+MUTED = "#8997A6"
+ACCENT = "#4F8CF7"
+ACCENT_HI = "#74A5FA"
+DISABLED = "#33414F"
+GREEN = "#4CC38A"
+AMBER = "#E8B84A"
+RED = "#E5675C"
+
+FONT = "Segoe UI"
+
+
+class Button(tk.Label):
+    """Flat button with hover effect."""
+
+    def __init__(self, parent, text, command, primary=False, **kw):
+        self.primary = primary
+        self.command = command
+        self.enabled = True
+        self.base = ACCENT if primary else PANEL_HI
+        self.hover = ACCENT_HI if primary else LINE
+        super().__init__(
+            parent, text=text, bg=self.base, fg="#FFFFFF" if primary else TEXT,
+            font=(FONT, 11, "bold" if primary else "normal"),
+            cursor="hand2", padx=18, pady=10 if primary else 6, **kw)
+        self.bind("<Enter>", lambda e: self.enabled and self.config(bg=self.hover))
+        self.bind("<Leave>", lambda e: self.enabled and self.config(bg=self.base))
+        self.bind("<Button-1>", lambda e: self.enabled and self.command())
+
+    def set_enabled(self, enabled):
+        self.enabled = enabled
+        if enabled:
+            self.config(bg=self.base, fg="#FFFFFF" if self.primary else TEXT,
+                        cursor="hand2")
+        else:
+            self.config(bg=DISABLED, fg=MUTED, cursor="arrow")
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Tiers Matcher")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.file_a = ""
+        self.file_b = ""
+        self.output = ""
+        self.state_ = {}
+
+        self._style_ttk()
+        self._build()
+        # size the window to its content, capped to the screen height
+        self.update_idletasks()
+        w = 640
+        h = min(self.winfo_reqheight(), self.winfo_screenheight() - 90)
+        x = (self.winfo_screenwidth() - w) // 2
+        y = max((self.winfo_screenheight() - h) // 2 - 30, 0)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+
+    # ---------- styling of ttk widgets ----------
+    def _style_ttk(self):
+        s = ttk.Style(self)
+        s.theme_use("clam")
+        s.configure("Match.Horizontal.TProgressbar", troughcolor=PANEL_HI,
+                    background=ACCENT, bordercolor=PANEL_HI,
+                    lightcolor=ACCENT, darkcolor=ACCENT, thickness=6)
+        s.configure("Match.Horizontal.TScale", background=PANEL,
+                    troughcolor=PANEL_HI, bordercolor=PANEL,
+                    lightcolor=PANEL, darkcolor=PANEL)
+
+    # ---------- layout ----------
+    def _build(self):
+        pad = 32
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", padx=pad, pady=(20, 12))
+        tk.Label(head, text="Tiers Matcher", bg=BG, fg=TEXT,
+                 font=(FONT, 24, "bold")).pack(anchor="w")
+        tk.Label(head, text="Find each Tiers name in your list and paste the match next to it.",
+                 bg=BG, fg=MUTED, font=(FONT, 11)).pack(anchor="w", pady=(4, 0))
+
+        body = tk.Frame(self, bg=BG)
+        body.pack(fill="x", padx=pad)
+
+        self.a_name = self._file_card(
+            body, "Your list", f"The Excel file with the names in column {A_COL}",
+            self.pick_a)
+        self.b_name = self._file_card(
+            body, "Tiers file", f"The Excel file with the Tiers in column {B_TIERS_COL}",
+            self.pick_b)
+
+        # strictness
+        card = tk.Frame(body, bg=PANEL)
+        card.pack(fill="x", pady=(0, 10))
+        inner = tk.Frame(card, bg=PANEL)
+        inner.pack(fill="x", padx=18, pady=10)
+        top = tk.Frame(inner, bg=PANEL)
+        top.pack(fill="x")
+        tk.Label(top, text="Match strictness", bg=PANEL, fg=TEXT,
+                 font=(FONT, 11, "bold")).pack(side="left")
+        self.thr_value = tk.Label(top, text=f"{DEFAULT_THRESHOLD}%", bg=PANEL,
+                                  fg=ACCENT_HI, font=(FONT, 11, "bold"))
+        self.thr_value.pack(side="right")
+        self.threshold = tk.DoubleVar(value=DEFAULT_THRESHOLD)
+        ttk.Scale(inner, from_=60, to=100, variable=self.threshold,
+                  style="Match.Horizontal.TScale",
+                  command=lambda v: self.thr_value.config(text=f"{int(float(v))}%")
+                  ).pack(fill="x", pady=(10, 4))
+        tk.Label(inner, text="Lower finds more matches. Higher only accepts near-identical names.",
+                 bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(anchor="w")
+
+        # run
+        self.run_btn = Button(body, "Match names", self.start, primary=True)
+        self.run_btn.pack(fill="x", pady=(2, 10))
+        self.run_btn.set_enabled(False)
+
+        self.progress = ttk.Progressbar(body, style="Match.Horizontal.TProgressbar",
+                                        mode="determinate", maximum=100)
+        self.progress.pack(fill="x")
+
+        self.status = tk.Label(body, text="Choose both files to start.", bg=BG,
+                               fg=MUTED, font=(FONT, 10), anchor="w")
+        self.status.pack(fill="x", pady=(6, 10))
+
+        # result tiles
+        tiles = tk.Frame(body, bg=BG)
+        tiles.pack(fill="x")
+        for i in range(3):
+            tiles.columnconfigure(i, weight=1, uniform="t")
+        self.t_exact = self._tile(tiles, 0, "Exact", GREEN)
+        self.t_fuzzy = self._tile(tiles, 1, "Similar, check them", AMBER)
+        self.t_missing = self._tile(tiles, 2, "Not found", RED)
+
+        # result actions: always visible, enabled once the file is saved
+        self.actions = tk.Frame(body, bg=BG)
+        self.actions.pack(fill="x", pady=(12, 16))
+        self.saved_label = tk.Label(self.actions, text="Nothing saved yet.", bg=BG,
+                                    fg=MUTED, font=(FONT, 9), anchor="w",
+                                    justify="left", wraplength=570)
+        self.saved_label.pack(fill="x", pady=(0, 8))
+        row = tk.Frame(self.actions, bg=BG)
+        row.pack(fill="x")
+        for i in range(3):
+            row.columnconfigure(i, weight=1, uniform="b")
+        self.btn_save = Button(row, "Save as...", self.save_as, primary=True)
+        self.btn_save.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self.btn_open = Button(row, "Open result", self.open_result)
+        self.btn_open.grid(row=0, column=1, sticky="nsew", padx=6)
+        self.btn_folder = Button(row, "Show folder", self.open_folder)
+        self.btn_folder.grid(row=0, column=2, sticky="nsew", padx=(6, 0))
+        self._set_actions(False)
+
+    def _file_card(self, parent, title, hint, command):
+        card = tk.Frame(parent, bg=PANEL)
+        card.pack(fill="x", pady=(0, 10))
+        inner = tk.Frame(card, bg=PANEL)
+        inner.pack(fill="x", padx=18, pady=10)
+        left = tk.Frame(inner, bg=PANEL)
+        left.pack(side="left", fill="x", expand=True)
+        tk.Label(left, text=title, bg=PANEL, fg=TEXT,
+                 font=(FONT, 11, "bold")).pack(anchor="w")
+        name = tk.Label(left, text=hint, bg=PANEL, fg=MUTED, font=(FONT, 10),
+                        anchor="w", justify="left", wraplength=360)
+        name.pack(anchor="w", pady=(3, 0))
+        Button(inner, "Browse", command).pack(side="right")
+        return name
+
+    def _tile(self, parent, col, label, color):
+        t = tk.Frame(parent, bg=PANEL)
+        t.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 7, 0 if col == 2 else 7))
+        bar = tk.Frame(t, bg=color, height=3)
+        bar.pack(fill="x")
+        num = tk.Label(t, text="-", bg=PANEL, fg=color, font=(FONT, 22, "bold"))
+        num.pack(pady=(8, 0))
+        tk.Label(t, text=label, bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(pady=(0, 8))
+        return num
+
+    # ---------- actions ----------
+    def _pick(self):
+        return filedialog.askopenfilename(
+            title="Choose an Excel file",
+            filetypes=[("Excel files", "*.xlsx *.xlsm"), ("All files", "*.*")])
+
+    def pick_a(self):
+        path = self._pick()
+        if path:
+            self.file_a = path
+            self.a_name.config(text=os.path.basename(path), fg=TEXT)
+            self._refresh()
+
+    def pick_b(self):
+        path = self._pick()
+        if path:
+            self.file_b = path
+            self.b_name.config(text=os.path.basename(path), fg=TEXT)
+            self._refresh()
+
+    def _set_actions(self, enabled):
+        for b in (self.btn_save, self.btn_open, self.btn_folder):
+            b.set_enabled(enabled)
+
+    def _refresh(self):
+        ready = bool(self.file_a and self.file_b)
+        self.run_btn.set_enabled(ready)
+        self.status.config(text="Ready." if ready else "Choose both files to start.",
+                           fg=MUTED)
+
+    def start(self):
+        self.run_btn.set_enabled(False)
+        self._set_actions(False)
+        self.saved_label.config(text="Nothing saved yet.", fg=MUTED)
+        for t in (self.t_exact, self.t_fuzzy, self.t_missing):
+            t.config(text="-")
+        self.progress["value"] = 0
+        self.status.config(text="Matching names...", fg=MUTED)
+        self.state_ = {"done": 0, "total": 1, "result": None, "error": None,
+                       "finished": False}
+        threading.Thread(target=self._work, daemon=True).start()
+        self.after(60, self._poll)
+
+    def _work(self):
+        s = self.state_
+        try:
+            s["result"] = process_files(
+                self.file_a, self.file_b, int(self.threshold.get()),
+                lambda d, t: s.update(done=d, total=t))
+        except PermissionError:
+            s["error"] = "Close the Excel files in Excel, then try again."
+        except Exception as e:  # noqa: BLE001
+            s["error"] = f"Something went wrong: {e}"
+        finally:
+            s["finished"] = True
+
+    def _poll(self):
+        s = self.state_
+        self.progress["value"] = 100 * s["done"] / max(s["total"], 1)
+        if not s["finished"]:
+            self.after(60, self._poll)
+            return
+        self.run_btn.set_enabled(True)
+        if s["error"]:
+            self.status.config(text=s["error"], fg=RED)
+            return
+        r = s["result"]
+        self.progress["value"] = 100
+        self.output = r["output"]
+        self.t_exact.config(text=str(r["exact"]))
+        self.t_fuzzy.config(text=str(r["fuzzy"]))
+        self.t_missing.config(text=str(r["missing"]))
+        self.status.config(text="Done. Saved automatically. Yellow cells are similar matches: check them.",
+                           fg=GREEN)
+        self.saved_label.config(text=f"Saved in: {self.output}", fg=TEXT)
+        self._set_actions(True)
+        messagebox.showinfo(
+            "Saved",
+            f"Your file was saved in:\n\n{self.output}\n\n"
+            "Use Save as... to save a copy somewhere else.")
+
+    def _open(self, path):
+        if sys.platform.startswith("win"):
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            os.system(f'open "{path}"')
+        else:
+            os.system(f'xdg-open "{path}"')
+
+    def open_result(self):
+        if self.output:
+            self._open(self.output)
+
+    def open_folder(self):
+        if self.output:
+            self._open(os.path.dirname(self.output))
+
+    def save_as(self):
+        if not self.output:
+            return
+        dest = filedialog.asksaveasfilename(
+            title="Save result as", defaultextension=".xlsx",
+            initialdir=os.path.dirname(self.output),
+            initialfile=os.path.basename(self.output),
+            filetypes=[("Excel file", "*.xlsx")])
+        if not dest:
+            return
+        try:
+            if os.path.abspath(dest) != os.path.abspath(self.output):
+                shutil.copyfile(self.output, dest)
+            self.output = dest
+            self.saved_label.config(text=f"Saved in: {dest}", fg=TEXT)
+            self.status.config(text="Saved.", fg=GREEN)
+            messagebox.showinfo("Saved", f"Your file was saved in:\n\n{dest}")
+        except PermissionError:
+            self.status.config(
+                text="Could not save there. Close the file in Excel or pick another place.",
+                fg=RED)
+
+
+if __name__ == "__main__":
+    App().mainloop()
